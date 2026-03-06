@@ -181,7 +181,7 @@ async function setupReceiverWebRTC() {
     proto: 'webrtc',
     IP: '0.0.0.0',
     port: 0,
-    echo: false,
+    echo: true,
     alert: true,
     type: [CONFIG.datatype],
   })
@@ -214,26 +214,31 @@ async function setupReceiverWebRTC() {
 
   // Listen for incoming data on the receiver DataChannel
   receiverDC.onmessage = (event) => {
+    log(`Received data on receiver DC: ${event.data.byteLength} bytes`, 'webrtc')
     const parsed = parsePacket(event.data)
-    if (!parsed) return
+    if (!parsed) { log('Failed to parse packet (too small)', 'err'); return }
+    log(`Parsed packet: sourceID=${parsed.sourceID}, payload=${parsed.payload.substring(0, 100)}`, 'webrtc')
     try {
       const msg = JSON.parse(parsed.payload)
       addMessage(msg.nick || 'Unknown', msg.text || '', msg.timestamp)
     } catch (e) {
-      log(`Failed to parse message: ${e.message}`, 'err')
+      log(`Failed to parse message JSON: ${e.message}`, 'err')
     }
   }
 
   // Subscribe to existing streams if any
+  log(`Receiver response streamList: ${JSON.stringify(resp.streamList)}`, 'webrtc')
   if (resp.streamList && resp.streamList.length > 0) {
     const streamIDs = resp.streamList.map(s => s.streamID)
-    log(`Found ${streamIDs.length} existing stream(s), subscribing...`, '')
-    await corelink.generic({
+    log(`Found ${streamIDs.length} existing stream(s), subscribing to: ${JSON.stringify(streamIDs)}`, '')
+    const subResp = await corelink.generic({
       function: 'subscribe',
       receiverID: receiverStreamID,
       streamIDs,
     })
-    log('Subscribed to existing streams', 'ok')
+    log(`Subscribe response: ${JSON.stringify(subResp)}`, 'ok')
+  } else {
+    log('No existing streams to subscribe to', 'warn')
   }
 }
 
@@ -257,20 +262,38 @@ msgInput.addEventListener('keydown', (e) => {
 
 // --- Auto-subscribe to new streams ---
 
+const pendingStreams = []
+
 corelink.on('receiver', async (data) => {
   log(`New stream available: ${data.streamID}`, '')
+  if (!receiverStreamID) {
+    log(`Receiver not ready yet, queuing stream ${data.streamID}`, 'warn')
+    pendingStreams.push(data.streamID)
+    return
+  }
+  await subscribeToStream(data.streamID)
+})
+
+async function subscribeToStream(streamID) {
   try {
     await corelink.generic({
       function: 'subscribe',
       receiverID: receiverStreamID,
-      streamIDs: [data.streamID],
+      streamIDs: [streamID],
     })
-    log(`Subscribed to stream ${data.streamID}`, 'ok')
+    log(`Subscribed to stream ${streamID}`, 'ok')
     addSystemMessage(`A new participant joined.`)
   } catch (e) {
-    log(`Failed to subscribe: ${e.message}`, 'err')
+    log(`Failed to subscribe to ${streamID}: ${e.message}`, 'err')
   }
-})
+}
+
+async function subscribePending() {
+  for (const id of pendingStreams) {
+    await subscribeToStream(id)
+  }
+  pendingStreams.length = 0
+}
 
 // --- Main ---
 
@@ -288,11 +311,15 @@ async function init() {
     log('Authenticated with Corelink server', 'ok')
     connStatus.textContent = 'Authenticated'
 
+    // Setup receiver FIRST (before sender) to avoid server-initiated
+    // notifications consuming the browser lib's retry limit during setup
+    await setupReceiverWebRTC()
+
     // Setup sender (WebRTC)
     await setupSenderWebRTC()
 
-    // Setup receiver (WebRTC)
-    await setupReceiverWebRTC()
+    // Subscribe to any streams that arrived while setting up
+    await subscribePending()
 
     // Enable chat UI
     msgInput.disabled = false
